@@ -10,7 +10,10 @@ It implements three schemes, in increasing order of power:
 |---|---|---|
 | **Lamport OTS** | 1 message, ever | 8 KB |
 | **Winternitz OTS (WOTS, w=16)** | 1 message, ever | ~2.1 KB |
-| **XMSS-lite** (Merkle tree over Lamport) | 2^height messages | 8 KB + auth path |
+| **XMSS-lite** (Merkle tree over Lamport) | 2^height messages | ~24 KB + auth path (8 KB Lamport signature + the 16 KB one-time public key it verifies against) |
+
+The command line enforces "one time": after a Lamport key signs once, it
+is marked used in `key.json` and a second `sign` is refused.
 
 ## Why hash-based signatures are post-quantum
 

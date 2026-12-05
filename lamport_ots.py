@@ -197,11 +197,9 @@ class XMSS:
         }
 
     def _save_state(self, path: str):
-        with open(path, "w") as f:
-            json.dump({"next_index": self.next_index,
-                       "root": self.root.hex()}, f)
-            f.flush()
-            os.fsync(f.fileno())  # durable BEFORE the signature is released
+        # durable BEFORE the signature is released
+        _write_json_durable(path, {"next_index": self.next_index,
+                                   "root": self.root.hex()})
 
     def _load_state(self, path: str):
         try:
@@ -211,17 +209,48 @@ class XMSS:
             return
         if not hmac.compare_digest(state["root"], self.root.hex()):
             raise ValueError("state file belongs to a different XMSS key")
-        self.next_index = state["next_index"]
+        # Never move the counter backwards: a state file restored from an
+        # older backup must not hand out a leaf this key already used.
+        self.next_index = max(self.next_index, state["next_index"])
+
+
+def _write_json_durable(path: str, obj) -> None:
+    """Write JSON atomically: temp file, fsync, rename over the target.
+    A crash leaves either the old file or the new one, never half of one."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _is_hashes(xs, n: int) -> bool:
+    return (isinstance(xs, list) and len(xs) == n
+            and all(isinstance(x, bytes) and len(x) == HLEN for x in xs))
 
 
 def xmss_verify(root: bytes, msg: bytes, sig: dict) -> bool:
-    if not lamport_verify(sig["ots_pk"], msg, sig["ots_sig"]):
+    # Verifiers see attacker-controlled input: check every shape first and
+    # answer False, never raise, on anything malformed.
+    try:
+        pk, path, index = sig["ots_pk"], sig["auth_path"], sig["index"]
+        if not (isinstance(pk, list) and len(pk) == 256
+                and all(_is_hashes(pair, 2) for pair in pk)):
+            return False
+        if not (_is_hashes(sig["ots_sig"], 256)
+                and isinstance(path, list) and len(path) <= 32
+                and _is_hashes(path, len(path))
+                and isinstance(index, int) and not isinstance(index, bool)):
+            return False
+    except (KeyError, TypeError):
         return False
-    count = 1 << len(sig["auth_path"])  # XMSS trees are power-of-2
-    if not 0 <= sig["index"] < count:
+    if not lamport_verify(pk, msg, sig["ots_sig"]):
         return False
-    node = _tree_root_from_path(_leaf_hash(sig["ots_pk"]), sig["index"],
-                                count, sig["auth_path"])
+    count = 1 << len(path)  # XMSS trees are power-of-2
+    if not 0 <= index < count:
+        return False
+    node = _tree_root_from_path(_leaf_hash(pk), index, count, path)
     return hmac.compare_digest(node, root)
 
 
@@ -315,14 +344,22 @@ def main(argv=None):
         with open("key.json") as f:
             secret = json.load(f)
         if secret["scheme"] == "lamport":
+            # One-time means one time: refuse a second signature, and mark
+            # the key used on disk BEFORE the first signature is released.
+            if secret.get("used"):
+                print("REFUSED: this Lamport key has already signed a message. "
+                      "Signing a second one would let anyone forge signatures. "
+                      "Run keygen for a new key.")
+                return 1
+            secret["used"] = True
+            _write_json_durable("key.json", secret)
             sig = {"scheme": "lamport",
                    "sig": _hexify(lamport_sign(_unhexify(secret["sk"]), msg))}
         else:
             x = _xmss_from_json(secret["xmss"])
             s = x.sign(msg, state_path="xmss-state.json")
             secret["xmss"] = _xmss_to_json(x)
-            with open("key.json", "w") as f:
-                json.dump(secret, f)
+            _write_json_durable("key.json", secret)
             sig = {"scheme": "xmss", "index": s["index"],
                    "ots_sig": _hexify(s["ots_sig"]), "ots_pk": _hexify(s["ots_pk"]),
                    "auth_path": _hexify(s["auth_path"])}

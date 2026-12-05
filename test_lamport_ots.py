@@ -129,6 +129,54 @@ def test_xmss_state_resume_uses_next_index():
         assert xmss_verify(y.root, MSG, sig)
 
 
+def test_xmss_state_rollback_does_not_reuse_leaf():
+    # A state file restored from an older backup must not move the counter
+    # backwards while the key itself knows later leaves were used.
+    with tempfile.TemporaryDirectory() as d:
+        state = os.path.join(d, "state.json")
+        x = XMSS(height=2)
+        x.sign(MSG, state_path=state)
+        x.sign(MSG, state_path=state)
+        with open(state, "w") as f:  # "restore" the first-ever state file
+            json.dump({"next_index": 0, "root": x.root.hex()}, f)
+        assert x.sign(MSG, state_path=state)["index"] == 2
+
+
+def test_xmss_verify_malformed_returns_false():
+    x = XMSS(height=2)
+    sig = x.sign(MSG)
+    assert xmss_verify(x.root, MSG, sig)
+    bad_inputs = [
+        {**sig, "ots_pk": sig["ots_pk"][:10]},
+        {**sig, "ots_sig": sig["ots_sig"][:-1]},
+        {**sig, "auth_path": sig["auth_path"] + [b"short"]},
+        {**sig, "index": "0"},
+        {**sig, "index": True},
+        {k: v for k, v in sig.items() if k != "auth_path"},
+        {**sig, "ots_pk": None},
+    ]
+    for bad in bad_inputs:
+        assert xmss_verify(x.root, MSG, bad) is False
+
+
+def test_cli_lamport_refuses_second_signature():
+    from lamport_ots import main
+    old = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        os.chdir(d)
+        try:
+            assert main(["keygen"]) == 0
+            assert main(["sign", "pay alice 10"]) == 0
+            assert main(["verify", "pay alice 10"]) == 0
+            with open("sig.json") as f:
+                first = f.read()
+            assert main(["sign", "pay mallory 1000"]) == 1  # refused
+            with open("sig.json") as f:
+                assert f.read() == first  # first signature left untouched
+        finally:
+            os.chdir(old)
+
+
 def test_xmss_state_reload_continues_index():
     with tempfile.TemporaryDirectory() as d:
         state = os.path.join(d, "state.json")
